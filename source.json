@@ -2,7 +2,7 @@
   "id": "wco",
   "name": "WCO",
   "icon": "icon.svg",
-  "version": "2.4",
+  "version": "2.5",
   "description": "Anime (dub & sub) and cartoons from WatchCartoonOnline (wcostream, wcoflix, wcoforever, wcoanimedub, wcoanimesub, wco.tv).",
   "kinds": [
     "show"

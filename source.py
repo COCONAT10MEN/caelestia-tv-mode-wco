@@ -46,7 +46,7 @@ UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
-API_UA = "caelestia-tv-mode-wco/2.4"
+API_UA = "caelestia-tv-mode-wco/2.5"
 
 MIRROR_MAP = {
     "wcostream": "https://www.wcostream.tv",
@@ -713,7 +713,7 @@ def aniskip_lookup(mal_id, ep_num, video_dur):
     cache = read_json("aniskip.json")
     if not isinstance(cache, dict):
         cache = {}
-    key = f"v4:{mal_id}:{ep_num}:{dur_bucket}"
+    key = f"v5:{mal_id}:{ep_num}:{dur_bucket}"
     now = int(time.time())
     hit = cache.get(key)
     if isinstance(hit, dict) and now - int(hit.get("at") or 0) < ANISKIP_TTL:
@@ -733,8 +733,8 @@ def aniskip_lookup(mal_id, ep_num, video_dur):
                 st = int(round(float(iv.get("startTime") or 0)))
                 en = int(round(float(iv.get("endTime") or 0)))
                 ln = int(round(float(res.get("episodeLength") or 0)))
-                # Reject submissions from a different broadcast cut (>15s duration difference)
-                if ln > 0 and abs(video_dur - ln) > 15:
+                # Reject submissions from a different broadcast cut (>25s duration difference)
+                if ln > 0 and abs(video_dur - ln) > 25:
                     continue
                 if st >= video_dur or en > video_dur + 10:
                     continue
