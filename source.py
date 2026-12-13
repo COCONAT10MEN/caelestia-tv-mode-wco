@@ -708,7 +708,7 @@ def aniskip_lookup(title, season_num, ep_num):
     cache = read_json("aniskip.json")
     if not isinstance(cache, dict):
         cache = {}
-    key = f"v2:{mal_id}:{ep_num}"
+    key = f"v3:{mal_id}:{ep_num}"
     now = int(time.time())
     hit = cache.get(key)
     if isinstance(hit, dict) and now - int(hit.get("at") or 0) < ANISKIP_TTL:
@@ -727,11 +727,14 @@ def aniskip_lookup(title, season_num, ep_num):
                 iv = res.get("interval") or {}
                 st = int(round(float(iv.get("startTime") or 0)))
                 en = int(round(float(iv.get("endTime") or 0)))
+                # The length of the video these times were taken on: TV mode lines the
+                # credits up with the end of WCO's own (often shorter) cut.
+                ln = int(round(float(res.get("episodeLength") or 0)))
                 if en > st >= 0:
                     if stype == "op" and intro is None:
                         intro = {"start": st, "end": en}
                     elif stype == "ed" and outro is None:
-                        outro = {"start": st, "end": en}
+                        outro = {"start": st, "end": en, **({"length": ln} if ln > en else {})}
     except urllib.error.HTTPError as e:
         if e.code != 404:
             return None, None
