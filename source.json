@@ -1,0 +1,112 @@
+{
+  "id": "wco",
+  "name": "WCO",
+  "icon": "icon.svg",
+  "version": "2.2",
+  "description": "Anime (dub & sub) and cartoons from WatchCartoonOnline (wcostream, wcoflix, wcoforever, wcoanimedub, wcoanimesub, wco.tv).",
+  "kinds": [
+    "show"
+  ],
+  "search": true,
+  "rows": true,
+  "filters": [
+    {
+      "id": "order",
+      "label": "Order",
+      "choices": [
+        { "id": "featured", "label": "Recent & Popular" },
+        { "id": "az", "label": "A to Z" },
+        { "id": "za", "label": "Z to A" }
+      ],
+      "default": "featured"
+    },
+    {
+      "id": "catalog",
+      "label": "Category",
+      "choices": [
+        { "id": "all", "label": "All" },
+        { "id": "dub", "label": "Dubbed Anime" },
+        { "id": "sub", "label": "Subbed Anime" },
+        { "id": "cartoon", "label": "Cartoons" },
+        { "id": "popular", "label": "Popular & Ongoing" }
+      ],
+      "default": "all"
+    },
+    {
+      "id": "genre",
+      "label": "Genre",
+      "choices": [
+        { "id": "any", "label": "Any" },
+        { "id": "14", "label": "Action" },
+        { "id": "4", "label": "Adventure" },
+        { "id": "6", "label": "Comedy" },
+        { "id": "16", "label": "Drama" },
+        { "id": "8", "label": "Fantasy" },
+        { "id": "20", "label": "Horror" },
+        { "id": "210", "label": "Isekai" },
+        { "id": "48", "label": "Magic" },
+        { "id": "32", "label": "Mecha" },
+        { "id": "12", "label": "Mystery" },
+        { "id": "30", "label": "Psychological" },
+        { "id": "22", "label": "Romance" },
+        { "id": "10", "label": "Sci-Fi" },
+        { "id": "25", "label": "Slice of Life" },
+        { "id": "29", "label": "Sports" },
+        { "id": "26", "label": "Supernatural" },
+        { "id": "24", "label": "Thriller" },
+        { "id": "95", "label": "Shounen" },
+        { "id": "103", "label": "Seinen" },
+        { "id": "53", "label": "School" },
+        { "id": "123", "label": "Family" },
+        { "id": "74", "label": "Superhero" },
+        { "id": "37", "label": "Martial Arts" },
+        { "id": "56", "label": "Historical" },
+        { "id": "43", "label": "Music" }
+      ],
+      "default": "any"
+    }
+  ],
+  "settings": [
+    {
+      "id": "language",
+      "label": "Default language",
+      "sub": "Preferred audio when a show has both dub and sub",
+      "choices": [
+        { "id": "dub", "label": "Dubbed" },
+        { "id": "sub", "label": "Subbed" }
+      ],
+      "default": "dub"
+    },
+    {
+      "id": "quality",
+      "label": "Quality",
+      "sub": "Default resolution for Auto playback and downloads",
+      "choices": [
+        { "id": "fhd", "label": "1080p (FHD)" },
+        { "id": "hd", "label": "720p (HD)" },
+        { "id": "sd", "label": "576p (SD)" }
+      ],
+      "default": "fhd"
+    },
+    {
+      "id": "mirror",
+      "label": "Mirror",
+      "sub": "Which WCO domain to connect to",
+      "choices": [
+        { "id": "auto", "label": "Auto (Failover)" },
+        { "id": "wcostream", "label": "wcostream.tv" },
+        { "id": "wcoflix", "label": "wcoflix.tv (wcofun)" },
+        { "id": "wcoforever", "label": "wcoforever.net" },
+        { "id": "wcoanimedub", "label": "wcoanimedub.tv" },
+        { "id": "wcoanimesub", "label": "wcoanimesub.tv" },
+        { "id": "wco", "label": "wco.tv" }
+      ],
+      "default": "auto"
+    }
+  ],
+  "protocol": 1,
+  "command": [
+    "python3",
+    "source.py"
+  ]
+}
