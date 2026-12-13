@@ -32,6 +32,7 @@ import json
 import os
 import re
 import socket
+import struct
 import sys
 import time
 import urllib.error
@@ -45,7 +46,7 @@ UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
-API_UA = "caelestia-tv-mode-wco/2.2"
+API_UA = "caelestia-tv-mode-wco/2.4"
 
 MIRROR_MAP = {
     "wcostream": "https://www.wcostream.tv",
@@ -696,19 +697,23 @@ def anilist_lookup(title, season_num=1):
     return result
 
 
-def aniskip_lookup(title, season_num, ep_num):
-    """Best-effort AniSkip opening & ending timestamp lookup -> (intro, outro)."""
-    if not title or ep_num <= 0:
+def aniskip_lookup(mal_id, ep_num, video_dur):
+    """Best-effort AniSkip opening & ending lookup matched against WCO's real video duration.
+
+    Only returns timestamps when AniSkip has a submission matching this cut's duration
+    (within 15s), so re-edited/shortened English dubs (e.g. 22 min vs 24 min Japanese cut)
+    never receive bogus timestamps that skip show footage or poison TV Mode's learned skips.
+    """
+    if mal_id <= 0 or ep_num <= 0 or video_dur < 60:
         return None, None
-    al = anilist_lookup(title, season_num=season_num)
-    mal_id = int(al.get("mal_id") or 0)
-    if mal_id <= 0:
-        return None, None
+
+    req_len = int(round(video_dur))
+    dur_bucket = int(round(video_dur / 5.0) * 5)
 
     cache = read_json("aniskip.json")
     if not isinstance(cache, dict):
         cache = {}
-    key = f"v3:{mal_id}:{ep_num}"
+    key = f"v4:{mal_id}:{ep_num}:{dur_bucket}"
     now = int(time.time())
     hit = cache.get(key)
     if isinstance(hit, dict) and now - int(hit.get("at") or 0) < ANISKIP_TTL:
@@ -717,7 +722,7 @@ def aniskip_lookup(title, season_num, ep_num):
     intro = None
     outro = None
     try:
-        url = f"https://api.aniskip.com/v2/skip-times/{mal_id}/{ep_num}?types=op&types=ed&episodeLength=0"
+        url = f"https://api.aniskip.com/v2/skip-times/{mal_id}/{ep_num}?types=op&types=ed&episodeLength={req_len}"
         req = urllib.request.Request(url, headers={"User-Agent": API_UA, "Accept": "application/json"})
         with urllib.request.urlopen(req, timeout=3.0) as r:
             data = json.loads(r.read().decode("utf-8"))
@@ -727,14 +732,17 @@ def aniskip_lookup(title, season_num, ep_num):
                 iv = res.get("interval") or {}
                 st = int(round(float(iv.get("startTime") or 0)))
                 en = int(round(float(iv.get("endTime") or 0)))
-                # The length of the video these times were taken on: TV mode lines the
-                # credits up with the end of WCO's own (often shorter) cut.
                 ln = int(round(float(res.get("episodeLength") or 0)))
+                # Reject submissions from a different broadcast cut (>15s duration difference)
+                if ln > 0 and abs(video_dur - ln) > 15:
+                    continue
+                if st >= video_dur or en > video_dur + 10:
+                    continue
                 if en > st >= 0:
                     if stype == "op" and intro is None:
                         intro = {"start": st, "end": en}
                     elif stype == "ed" and outro is None:
-                        outro = {"start": st, "end": en, **({"length": ln} if ln > en else {})}
+                        outro = {"start": st, "end": en, **({"length": ln} if ln >= en else {})}
     except urllib.error.HTTPError as e:
         if e.code != 404:
             return None, None
@@ -1168,22 +1176,62 @@ def is_premium_gated(page_html):
     )
 
 
+def parse_mvhd_duration(data):
+    """Extract duration in seconds from an MP4 mvhd atom inside raw header/tail bytes."""
+    idx = 0
+    while True:
+        pos = data.find(b"mvhd", idx)
+        if pos < 4:
+            return 0.0
+        size = struct.unpack(">I", data[pos - 4:pos])[0]
+        if 100 <= size <= 200 and pos + 24 <= len(data):
+            ver = data[pos + 4]
+            if ver == 0:
+                timescale, dur = struct.unpack(">II", data[pos + 16:pos + 24])
+            elif ver == 1 and pos + 36 <= len(data):
+                timescale, dur = struct.unpack(">IQ", data[pos + 24:pos + 36])
+            else:
+                idx = pos + 4
+                continue
+            if timescale > 0 and dur > 0:
+                sec = dur / timescale
+                if 10.0 <= sec <= 36000.0:
+                    return sec
+        idx = pos + 4
+
+
 def probe_video_url(url, headers):
-    """Quick 1-byte Range check to ensure the candidate stream is a real video (not 404/error.mp4)."""
+    """Verify candidate stream is a real video and read its MP4 duration in one Range request.
+
+    Returns (ok: bool, duration_sec: float).
+    """
     hdrs = dict(headers)
-    hdrs["Range"] = "bytes=0-0"
+    hdrs["Range"] = "bytes=0-65535"
     req = urllib.request.Request(url, headers=hdrs)
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
             final = r.geturl()
             ct = (r.headers.get("Content-Type") or "").lower()
             if "error.mp4" in final.lower():
-                return False
-            if r.status in (200, 206) and ("video/" in ct or "octet-stream" in ct or "mpegurl" in ct):
-                return True
-            return False
+                return False, 0.0
+            if r.status not in (200, 206) or not ("video/" in ct or "octet-stream" in ct or "mpegurl" in ct):
+                return False, 0.0
+            chunk = r.read(65536)
+            dur = parse_mvhd_duration(chunk)
+            if not dur:
+                cr = r.headers.get("Content-Range") or ""
+                total = int(cr.split("/")[-1]) if "/" in cr and cr.split("/")[-1].isdigit() else 0
+                if total > 65536:
+                    try:
+                        th = dict(headers)
+                        th["Range"] = f"bytes={max(0, total - 131072)}-{total - 1}"
+                        with urllib.request.urlopen(urllib.request.Request(final, headers=th), timeout=8) as r2:
+                            dur = parse_mvhd_duration(r2.read(131072))
+                    except Exception:
+                        pass
+            return True, dur
     except Exception:
-        return False
+        return False, 0.0
 
 
 def infer_episode_info(slug):
@@ -1210,15 +1258,16 @@ def resolve_stream(slug, kind, mirrors, opts, cfg):
     if not slug:
         fail("not_found", "No video id was given.")
 
-    # Kick off AniSkip lookup in parallel with WCO stream extraction so it adds zero latency
-    # (TV Mode's own per-show player setting controls whether Skip intro is shown).
-    intro_future = None
+    # Resolve MAL id via AniList in parallel with WCO scraping (cached); AniSkip itself
+    # runs once we know the real MP4 duration so localized dub cuts never get wrong times.
+    al_future = None
     executor = None
+    ep_num = 0
     if kind == "episode":
         show_title, season_num, ep_num, is_anime = infer_episode_info(slug)
         if is_anime and show_title and ep_num > 0:
             executor = ThreadPoolExecutor(max_workers=1)
-            intro_future = executor.submit(aniskip_lookup, show_title, season_num, ep_num)
+            al_future = executor.submit(anilist_lookup, show_title, season_num)
 
     embed_url = ""
     page_base = ""
@@ -1339,16 +1388,20 @@ def resolve_stream(slug, kind, mirrors, opts, cfg):
         qk, label, tok = item
         for srv in servers:
             cand = f"{srv}/getvid?evid={tok}"
-            if probe_video_url(cand, stream_headers):
-                return qk, label, cand
-        return qk, label, ""
+            ok, dur = probe_video_url(cand, stream_headers)
+            if ok:
+                return qk, label, cand, dur
+        return qk, label, "", 0.0
 
     verified = {}
+    durations = {}
     qualities = []
     with ThreadPoolExecutor(max_workers=min(4, len(present_tiers))) as qex:
-        for qk, label, working_url in qex.map(verify_tier, present_tiers):
+        for qk, label, working_url, dur in qex.map(verify_tier, present_tiers):
             if working_url:
                 verified[qk] = working_url
+                if dur > 0:
+                    durations[qk] = dur
                 qualities.append({"label": label, "url": working_url})
 
     pref = str(opts.get("quality") or cfg.get("quality") or "fhd").strip().lower()
@@ -1360,10 +1413,14 @@ def resolve_stream(slug, kind, mirrors, opts, cfg):
         qual_order = ["uhd", "4k", "fhd", "hd", "enc"]
 
     chosen = ""
+    chosen_dur = 0.0
     for qk in qual_order:
         if qk in verified:
             chosen = verified[qk]
+            chosen_dur = durations.get(qk, 0.0)
             break
+    if not chosen_dur and durations:
+        chosen_dur = next(iter(durations.values()))
 
     if not chosen:
         # Transient probe failure fallback: use preferred unprobed candidate and list unprobed tiers
@@ -1388,9 +1445,12 @@ def resolve_stream(slug, kind, mirrors, opts, cfg):
 
     intro = None
     outro = None
-    if intro_future is not None:
+    if al_future is not None:
         try:
-            intro, outro = intro_future.result(timeout=1.5)
+            al = al_future.result(timeout=1.5) or {}
+            mal_id = int(al.get("mal_id") or 0)
+            if mal_id > 0 and chosen_dur >= 60:
+                intro, outro = aniskip_lookup(mal_id, ep_num, chosen_dur)
         except Exception:
             intro, outro = None, None
         executor.shutdown(wait=False)
