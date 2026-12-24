@@ -3,7 +3,7 @@
 A source plugin for [Caelestia TV Mode](https://github.com/COCONAT10MEN/caelestia-tv-mode)
 that brings WatchCartoonOnline (WCO) — English dubbed anime, subbed anime, and cartoons — into Watch.
 
-✅ Tested with TV mode 3.2.0
+✅ Tested with TV mode 3.4.1
 
 ## Install
 
@@ -39,7 +39,8 @@ in your library, and downloads stay on disk.
 - Filters: Order (Recent & Popular / A to Z / Z to A), Category (All / Dubbed Anime / Subbed Anime / Cartoons / Popular & Ongoing), and 25 live WCO Genres
 - Settings: Default language (Dubbed / Subbed), Quality (1080p / 720p / 576p), Mirror (Auto failover or pinned mirror)
 - Per-show option: Language (Dubbed / Subbed) on dual-audio anime
-- Multi-resolution streaming and downloads (`1080p`, `720p`, `576p` with download sizes), anime backdrops, Skip intro, and Skip credits
+- Multi-resolution streaming and downloads (`1080p`, `720p`, `576p` with download sizes) and anime backdrops
+- Skip intro and Skip credits are found by TV Mode itself (3.3 and newer), for every source
 
 ## Logging in (optional — WCO Premium only)
 

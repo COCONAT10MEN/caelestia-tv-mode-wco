@@ -10,7 +10,7 @@ Supports:
     Quality, Mirror) via TV_OPTIONS
   - Per-show Language option (Dubbed / Subbed) on dual-audio anime
   - Online search combining WCO live search + full catalog index + typo-tolerant fuzzy search
-  - Anime backdrops, release years, Skip intro & Skip credits timestamps (AniList + AniSkip)
+  - Anime backdrops and release years (AniList)
   - Multi-resolution FHD/HD/SD MP4 stream resolution (qualities) for mpv & downloads
 
 Commands (Caelestia TV Mode source plugin protocol v1):
@@ -20,8 +20,8 @@ Commands (Caelestia TV Mode source plugin protocol v1):
   python3 source.py movies [<page>]          -> {"items": [...], "next": <page> | null}
   python3 source.py movie <id>               -> one movie
   python3 source.py search <words> [<page>]  -> {"items": [...], "next": <page> | null}
-  python3 source.py stream episode <id>      -> {"url", "headers", "subtitles", "qualities", "intro", "outro"}
-  python3 source.py stream movie <id>        -> {"url", "headers", "subtitles", "qualities", "intro", "outro"}
+  python3 source.py stream episode <id>      -> {"url", "headers", "subtitles", "qualities"}
+  python3 source.py stream movie <id>        -> {"url", "headers", "subtitles", "qualities"}
 """
 
 import base64
@@ -32,7 +32,6 @@ import json
 import os
 import re
 import socket
-import struct
 import sys
 import time
 import urllib.error
@@ -46,7 +45,7 @@ UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
-API_UA = "caelestia-tv-mode-wco/2.5"
+API_UA = "caelestia-tv-mode-wco/2.6"
 
 MIRROR_MAP = {
     "wcostream": "https://www.wcostream.tv",
@@ -72,7 +71,6 @@ CATALOG_TTL = 6 * 3600         # 6 hours
 GENRE_TTL = 12 * 3600          # 12 hours
 META_TTL = 7 * 24 * 3600       # 7 days
 ANILIST_TTL = 30 * 24 * 3600   # 30 days
-ANISKIP_TTL = 30 * 24 * 3600   # 30 days
 HTTP_TIMEOUT = 15
 
 
@@ -658,12 +656,12 @@ def anilist_lookup(title, season_num=1):
     payload = json.dumps({
         "query": (
             "query($s:String){Media(search:$s,type:ANIME){"
-            "idMal seasonYear bannerImage title{english romaji native} synonyms}}"
+            "seasonYear bannerImage title{english romaji native} synonyms}}"
         ),
         "variables": {"s": search_q},
     }).encode("utf-8")
 
-    result = {"at": now, "mal_id": 0, "year": 0, "backdrop": ""}
+    result = {"at": now, "year": 0, "backdrop": ""}
     try:
         req = urllib.request.Request(
             "https://graphql.anilist.co",
@@ -680,7 +678,6 @@ def anilist_lookup(title, season_num=1):
         if isinstance(media, dict) and (
             titles_match(search_q, media) or (season_num == 1 and titles_match(title, media))
         ):
-            result["mal_id"] = int(media.get("idMal") or 0)
             result["year"] = int(media.get("seasonYear") or 0)
             banner = media.get("bannerImage") or ""
             if isinstance(banner, str) and banner.startswith(("http://", "https://")):
@@ -695,88 +692,6 @@ def anilist_lookup(title, season_num=1):
     cache[key] = result
     write_json("anilist.json", cache)
     return result
-
-
-def aniskip_lookup(mal_id, ep_num, video_dur):
-    """Best-effort AniSkip opening & ending lookup matched against WCO's real video duration.
-
-    Only returns timestamps when AniSkip has a submission matching this cut's duration
-    (within 15s), so re-edited/shortened English dubs (e.g. 22 min vs 24 min Japanese cut)
-    never receive bogus timestamps that skip show footage or poison TV Mode's learned skips.
-    """
-    if mal_id <= 0 or ep_num <= 0 or video_dur < 60:
-        return None, None
-
-    req_len = int(round(video_dur))
-    dur_bucket = int(round(video_dur / 5.0) * 5)
-
-    cache = read_json("aniskip.json")
-    if not isinstance(cache, dict):
-        cache = {}
-    key = f"v5:{mal_id}:{ep_num}:{dur_bucket}"
-    now = int(time.time())
-    hit = cache.get(key)
-    if isinstance(hit, dict) and now - int(hit.get("at") or 0) < ANISKIP_TTL:
-        return hit.get("intro"), hit.get("outro")
-
-    intro = None
-    outro = None
-    try:
-        url = f"https://api.aniskip.com/v2/skip-times/{mal_id}/{ep_num}?types=op&types=ed&episodeLength={req_len}"
-        req = urllib.request.Request(url, headers={"User-Agent": API_UA, "Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=3.0) as r:
-            data = json.loads(r.read().decode("utf-8"))
-        if data.get("found") and isinstance(data.get("results"), list):
-            for res in data["results"]:
-                stype = res.get("skipType")
-                iv = res.get("interval") or {}
-                st = int(round(float(iv.get("startTime") or 0)))
-                en = int(round(float(iv.get("endTime") or 0)))
-                ln = int(round(float(res.get("episodeLength") or 0)))
-                # Reject submissions from a different broadcast cut (>25s duration difference)
-                if ln > 0 and abs(video_dur - ln) > 25:
-                    continue
-                if st >= video_dur or en > video_dur + 10:
-                    continue
-                if en > st >= 0:
-                    if stype == "op" and intro is None:
-                        intro = {"start": st, "end": en}
-                    elif stype == "ed" and outro is None:
-                        outro = {"start": st, "end": en, **({"length": ln} if ln >= en else {})}
-    except urllib.error.HTTPError as e:
-        if e.code != 404:
-            return None, None
-    except Exception:
-        return None, None
-
-    if len(cache) > 4000:
-        for k in sorted(cache, key=lambda x: int((cache.get(x) or {}).get("at") or 0))[:800]:
-            cache.pop(k, None)
-    cache[key] = {"at": now, "intro": intro, "outro": outro}
-    write_json("aniskip.json", cache)
-    return intro, outro
-
-
-def save_episode_map(slug, title, is_anime, seasons):
-    ep_map = read_json("ep_map.json")
-    if not isinstance(ep_map, dict):
-        ep_map = {}
-    now = int(time.time())
-    for s in seasons:
-        snum = int(s.get("number") or 1)
-        for e in s.get("episodes") or []:
-            ep_map[e["id"]] = {
-                "show": slug,
-                "title": title,
-                "season": snum,
-                "episode": int(e.get("number") or 1),
-                "anime": bool(is_anime),
-                "at": now,
-            }
-    if len(ep_map) > 5000:
-        for k in sorted(ep_map, key=lambda x: int((ep_map.get(x) or {}).get("at") or 0))[:1000]:
-            ep_map.pop(k, None)
-    write_json("ep_map.json", ep_map)
 
 
 # ===================================================================== show page parsing
@@ -1176,98 +1091,27 @@ def is_premium_gated(page_html):
     )
 
 
-def parse_mvhd_duration(data):
-    """Extract duration in seconds from an MP4 mvhd atom inside raw header/tail bytes."""
-    idx = 0
-    while True:
-        pos = data.find(b"mvhd", idx)
-        if pos < 4:
-            return 0.0
-        size = struct.unpack(">I", data[pos - 4:pos])[0]
-        if 100 <= size <= 200 and pos + 24 <= len(data):
-            ver = data[pos + 4]
-            if ver == 0:
-                timescale, dur = struct.unpack(">II", data[pos + 16:pos + 24])
-            elif ver == 1 and pos + 36 <= len(data):
-                timescale, dur = struct.unpack(">IQ", data[pos + 24:pos + 36])
-            else:
-                idx = pos + 4
-                continue
-            if timescale > 0 and dur > 0:
-                sec = dur / timescale
-                if 10.0 <= sec <= 36000.0:
-                    return sec
-        idx = pos + 4
-
-
 def probe_video_url(url, headers):
-    """Verify candidate stream is a real video and read its MP4 duration in one Range request.
-
-    Returns (ok: bool, duration_sec: float).
-    """
+    """Whether the candidate stream is a real video, from one small Range request."""
     hdrs = dict(headers)
-    hdrs["Range"] = "bytes=0-65535"
+    hdrs["Range"] = "bytes=0-1023"
     req = urllib.request.Request(url, headers=hdrs)
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
             final = r.geturl()
             ct = (r.headers.get("Content-Type") or "").lower()
             if "error.mp4" in final.lower():
-                return False, 0.0
-            if r.status not in (200, 206) or not ("video/" in ct or "octet-stream" in ct or "mpegurl" in ct):
-                return False, 0.0
-            chunk = r.read(65536)
-            dur = parse_mvhd_duration(chunk)
-            if not dur:
-                cr = r.headers.get("Content-Range") or ""
-                total = int(cr.split("/")[-1]) if "/" in cr and cr.split("/")[-1].isdigit() else 0
-                if total > 65536:
-                    try:
-                        th = dict(headers)
-                        th["Range"] = f"bytes={max(0, total - 131072)}-{total - 1}"
-                        with urllib.request.urlopen(urllib.request.Request(final, headers=th), timeout=8) as r2:
-                            dur = parse_mvhd_duration(r2.read(131072))
-                    except Exception:
-                        pass
-            return True, dur
+                return False
+            return r.status in (200, 206) and ("video/" in ct or "octet-stream" in ct or "mpegurl" in ct)
     except Exception:
-        return False, 0.0
-
-
-def infer_episode_info(slug):
-    """Look up (title, season, ep_num, is_anime) from cached ep_map, or infer from episode slug."""
-    ep_map = read_json("ep_map.json")
-    if isinstance(ep_map, dict) and isinstance(ep_map.get(slug), dict):
-        info = ep_map[slug]
-        return info.get("title") or "", int(info.get("season") or 1), int(info.get("episode") or 0), bool(info.get("anime"))
-
-    # Fallback inference from slug like 'jujutsu-kaisen-season-2-episode-5-english-dubbed'
-    is_anime = bool(re.search(r"english-(?:dubbed|subbed)", slug, re.I))
-    m = re.match(r"^(.*?)(?:-season-(\d+))?-episode-(\d+)\b", slug, re.I)
-    if m and is_anime:
-        title = m.group(1).replace("-", " ").strip().title()
-        snum = int(m.group(2) or 1)
-        ep_num = int(m.group(3) or 0)
-        return title, snum, ep_num, True
-    return "", 1, 0, False
+        return False
 
 
 def resolve_stream(slug, kind, mirrors, opts, cfg):
-    """Resolve a WCO episode or movie slug to a direct playable MP4 stream + headers + subtitles + intro."""
+    """Resolve a WCO episode or movie slug to a direct playable MP4 stream + headers + subtitles."""
     slug = slug.strip("/")
     if not slug:
         fail("not_found", "No video id was given.")
-
-    # Resolve MAL id via AniList in parallel with WCO scraping (cached); AniSkip itself
-    # runs once we know the real MP4 duration so localized dub cuts never get wrong times.
-    al_future = None
-    executor = None
-    ep_num = 0
-    if kind == "episode":
-        show_title, season_num, ep_num, is_anime = infer_episode_info(slug)
-        if is_anime and show_title and ep_num > 0:
-            executor = ThreadPoolExecutor(max_workers=1)
-            al_future = executor.submit(anilist_lookup, show_title, season_num)
 
     embed_url = ""
     page_base = ""
@@ -1281,8 +1125,6 @@ def resolve_stream(slug, kind, mirrors, opts, cfg):
         except HttpStatusError as e:
             last_err = e
             if e.code == 404:
-                if executor:
-                    executor.shutdown(wait=False)
                 fail("not_found", "This video is no longer on WCO.")
             continue
         except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as e:
@@ -1299,8 +1141,6 @@ def resolve_stream(slug, kind, mirrors, opts, cfg):
             break
 
     if not embed_url:
-        if executor:
-            executor.shutdown(wait=False)
         if premium_blocked:
             fail("auth", "This video requires a WCO Premium account.")
         if last_err:
@@ -1317,14 +1157,10 @@ def resolve_stream(slug, kind, mirrors, opts, cfg):
     try:
         _, vjs_html = http_get(vjs_url, headers={"Referer": page_base + "/"}, timeout=15, cfg=cfg)
     except Exception as e:
-        if executor:
-            executor.shutdown(wait=False)
         map_network_error(e, "The WCO video embed could not be loaded.")
 
     gvl_m = re.search(r'getJSON\(\s*["\']([^"\']*getvidlink\.php[^"\']+)["\']', vjs_html, re.I)
     if not gvl_m:
-        if executor:
-            executor.shutdown(wait=False)
         fail("unavailable", "WCO changed its player format (getvidlink not found).")
 
     gvl_url = urllib.parse.urljoin(vjs_url, html_lib.unescape(gvl_m.group(1)))
@@ -1342,8 +1178,6 @@ def resolve_stream(slug, kind, mirrors, opts, cfg):
         )
         data = json.loads(gvl_body)
     except Exception as e:
-        if executor:
-            executor.shutdown(wait=False)
         map_network_error(e, "WCO did not return a video stream link.")
 
     servers = []
@@ -1353,8 +1187,6 @@ def resolve_stream(slug, kind, mirrors, opts, cfg):
             servers.append(s)
 
     if not servers:
-        if executor:
-            executor.shutdown(wait=False)
         fail("unavailable", "WCO did not return a video server.")
 
     # Map every resolution WCO provides (highest to lowest) and verify each in parallel
@@ -1375,8 +1207,6 @@ def resolve_stream(slug, kind, mirrors, opts, cfg):
             present_tiers.append((qk, label, tok))
 
     if not present_tiers:
-        if executor:
-            executor.shutdown(wait=False)
         fail("unavailable", "WCO returned no playable video streams.")
 
     stream_headers = {
@@ -1388,20 +1218,16 @@ def resolve_stream(slug, kind, mirrors, opts, cfg):
         qk, label, tok = item
         for srv in servers:
             cand = f"{srv}/getvid?evid={tok}"
-            ok, dur = probe_video_url(cand, stream_headers)
-            if ok:
-                return qk, label, cand, dur
-        return qk, label, "", 0.0
+            if probe_video_url(cand, stream_headers):
+                return qk, label, cand
+        return qk, label, ""
 
     verified = {}
-    durations = {}
     qualities = []
     with ThreadPoolExecutor(max_workers=min(4, len(present_tiers))) as qex:
-        for qk, label, working_url, dur in qex.map(verify_tier, present_tiers):
+        for qk, label, working_url in qex.map(verify_tier, present_tiers):
             if working_url:
                 verified[qk] = working_url
-                if dur > 0:
-                    durations[qk] = dur
                 qualities.append({"label": label, "url": working_url})
 
     pref = str(opts.get("quality") or cfg.get("quality") or "fhd").strip().lower()
@@ -1413,14 +1239,10 @@ def resolve_stream(slug, kind, mirrors, opts, cfg):
         qual_order = ["uhd", "4k", "fhd", "hd", "enc"]
 
     chosen = ""
-    chosen_dur = 0.0
     for qk in qual_order:
         if qk in verified:
             chosen = verified[qk]
-            chosen_dur = durations.get(qk, 0.0)
             break
-    if not chosen_dur and durations:
-        chosen_dur = next(iter(durations.values()))
 
     if not chosen:
         # Transient probe failure fallback: use preferred unprobed candidate and list unprobed tiers
@@ -1443,28 +1265,12 @@ def resolve_stream(slug, kind, mirrors, opts, cfg):
             "lang": "en",
         })
 
-    intro = None
-    outro = None
-    if al_future is not None:
-        try:
-            al = al_future.result(timeout=1.5) or {}
-            mal_id = int(al.get("mal_id") or 0)
-            if mal_id > 0 and chosen_dur >= 60:
-                intro, outro = aniskip_lookup(mal_id, ep_num, chosen_dur)
-        except Exception:
-            intro, outro = None, None
-        executor.shutdown(wait=False)
-
     res = {
         "url": chosen,
         "headers": stream_headers,
         "subtitles": subtitles,
         "qualities": qualities,
     }
-    if intro:
-        res["intro"] = intro
-    if outro:
-        res["outro"] = outro
     answer(res)
 
 
@@ -1555,13 +1361,13 @@ def cmd_show(slug, mirrors, opts, cfg):
     backdrop = ""
     year = 0
 
-    # Best-effort AniList enrichment for anime backdrop & year (and primes MAL id for AniSkip)
+    # Best-effort AniList enrichment for anime backdrop & year
     if is_anime:
         al = anilist_lookup(title, season_num=1)
         backdrop = al.get("backdrop") or ""
         year = int(al.get("year") or 0)
 
-    # Save metadata & episode map for fast future cards + Skip intro lookups
+    # Save metadata for fast future cards
     meta_cache = read_json("meta_shows.json")
     if not isinstance(meta_cache, dict):
         meta_cache = {}
@@ -1575,7 +1381,6 @@ def cmd_show(slug, mirrors, opts, cfg):
         "at": int(time.time()),
     }
     write_json("meta_shows.json", meta_cache)
-    save_episode_map(slug, title, is_anime, seasons)
 
     out = {
         "id": slug,
