@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""WatchCartoonOnline (WCO) source plugin for Caelestia TV Mode 3.2 (protocol 1).
+"""WatchCartoonOnline (WCO) source plugin for Caelestia TV Mode 3.5 / 4.0 (protocol 1).
+
+Works on both PC (CLI command) and Android (answer(args, tv) entrypoint, stdlib only).
 
 Supports:
   - Automatic mirror failover across wcostream.tv, wcoflix.tv (wcofun),
@@ -7,21 +9,21 @@ Supports:
   - Home-style curated rows (Recent Releases, Latest Dubbed, Latest Subbed,
     Latest Cartoons, Popular & Ongoing)
   - In-tab Filters (Order, Category, Genre) and global Settings (Default language,
-    Quality, Mirror) via TV_OPTIONS
+    Quality, Mirror)
   - Per-show Language option (Dubbed / Subbed) on dual-audio anime
   - Online search combining WCO live search + full catalog index + typo-tolerant fuzzy search
-  - Anime backdrops and release years (AniList)
-  - Multi-resolution FHD/HD/SD MP4 stream resolution (qualities) for mpv & downloads
+  - Anime backdrops, season backdrops, trailers, and release years (AniList)
+  - Multi-resolution 2160p/1080p/720p/576p MP4 stream resolution (qualities)
 
 Commands (Caelestia TV Mode source plugin protocol v1):
-  python3 source.py rows                     -> {"rows": [{"title", "items"}, ...]}
-  python3 source.py shows [<page>]           -> {"items": [...], "next": <page> | null}
-  python3 source.py show <id>                -> show with seasons, episodes, and options
-  python3 source.py movies [<page>]          -> {"items": [...], "next": <page> | null}
-  python3 source.py movie <id>               -> one movie
-  python3 source.py search <words> [<page>]  -> {"items": [...], "next": <page> | null}
-  python3 source.py stream episode <id>      -> {"url", "headers", "subtitles", "qualities"}
-  python3 source.py stream movie <id>        -> {"url", "headers", "subtitles", "qualities"}
+  rows                     -> {"rows": [{"title", "items"}, ...]}
+  shows [<page>]           -> {"items": [...], "next": <page> | null}
+  show <id>                -> show with seasons, episodes, trailers, and options
+  movies [<page>]          -> {"items": [...], "next": <page> | null}
+  movie <id>               -> one movie
+  search <words> [<page>]  -> {"items": [...], "next": <page> | null}
+  stream episode <id>      -> {"url", "headers", "subtitles", "qualities"}
+  stream movie <id>        -> {"url", "headers", "subtitles", "qualities"}
 """
 
 import base64
@@ -33,19 +35,19 @@ import os
 import re
 import socket
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-CACHE_DIR = os.environ.get("TV_SOURCE_CACHE") or os.path.join(HERE, ".cache")
-
 UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
-API_UA = "caelestia-tv-mode-wco/2.6"
+API_UA = "caelestia-tv-mode-wco/3.0"
+
+_CACHE_LOCK = threading.Lock()
 
 MIRROR_MAP = {
     "wcostream": "https://www.wcostream.tv",
@@ -76,29 +78,24 @@ HTTP_TIMEOUT = 15
 
 # ===================================================================== protocol helpers
 
-def answer(obj):
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
-    sys.exit(0)
+class PluginError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = str(code or "failed")
+        self.message = str(message or "")[:200]
 
 
 def fail(code, message):
-    answer({"error": {"code": code, "message": message}})
+    raise PluginError(code, message)
 
 
 # ===================================================================== config, options & cache
 
-def load_options():
-    try:
-        raw = json.loads(os.environ.get("TV_OPTIONS") or "{}")
-        return raw if isinstance(raw, dict) else {}
-    except ValueError:
-        return {}
-
-
-def load_config():
+def load_config(plugin_dir, cache_dir):
     cfg = {}
-    for folder in (HERE, CACHE_DIR):
+    for folder in (plugin_dir, cache_dir):
+        if not folder:
+            continue
         path = os.path.join(folder, "config.json")
         if os.path.isfile(path):
             try:
@@ -111,33 +108,34 @@ def load_config():
     return cfg
 
 
-def cache_path(name):
-    os.makedirs(CACHE_DIR, exist_ok=True)
-    return os.path.join(CACHE_DIR, name)
+def cache_path(cache_dir, name):
+    os.makedirs(cache_dir, exist_ok=True)
+    return os.path.join(cache_dir, name)
 
 
-def read_json(name):
+def read_json(cache_dir, name):
     try:
-        with open(cache_path(name), encoding="utf-8") as f:
+        with open(cache_path(cache_dir, name), encoding="utf-8") as f:
             return json.load(f)
     except (OSError, ValueError):
         return None
 
 
-def write_json(name, obj):
-    try:
-        p = cache_path(name)
-        tmp = f"{p}.{os.getpid()}.part"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(obj, f, ensure_ascii=False, separators=(",", ":"))
-        os.replace(tmp, p)
-    except OSError:
-        pass
+def write_json(cache_dir, name, obj):
+    with _CACHE_LOCK:
+        try:
+            p = cache_path(cache_dir, name)
+            tmp = f"{p}.{os.getpid()}.{threading.get_ident()}.part"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(obj, f, ensure_ascii=False, separators=(",", ":"))
+            os.replace(tmp, p)
+        except OSError:
+            pass
 
 
-def get_mirrors(opts, cfg):
+def get_mirrors(opts, cfg, cache_dir):
     mirrors = []
-    # 1. Explicit TV_OPTIONS mirror setting (if not "auto")
+    # 1. Explicit mirror setting (if not "auto")
     opt_m = str(opts.get("mirror") or "auto").strip().lower()
     if opt_m in MIRROR_MAP:
         mirrors.append(MIRROR_MAP[opt_m])
@@ -149,7 +147,7 @@ def get_mirrors(opts, cfg):
             mirrors.append(c)
     # 3. Last working mirror (only when auto)
     if opt_m == "auto":
-        last = read_json("mirror.json")
+        last = read_json(cache_dir, "mirror.json")
         if isinstance(last, dict) and isinstance(last.get("base"), str):
             b = last["base"].rstrip("/")
             if b and b not in mirrors:
@@ -161,9 +159,9 @@ def get_mirrors(opts, cfg):
     return mirrors
 
 
-def remember_mirror(base, opts):
+def remember_mirror(base, opts, cache_dir):
     if str(opts.get("mirror") or "auto").strip().lower() == "auto":
-        write_json("mirror.json", {"base": base.rstrip("/"), "at": int(time.time())})
+        write_json(cache_dir, "mirror.json", {"base": base.rstrip("/"), "at": int(time.time())})
 
 
 # ===================================================================== HTTP helpers
@@ -198,7 +196,7 @@ def http_get(url, headers=None, timeout=HTTP_TIMEOUT, cfg=None):
     return http_request(url, data=None, headers=headers, timeout=timeout, cfg=cfg)
 
 
-def fetch_path_any_mirror(path, mirrors, opts=None, cfg=None, timeout=HTTP_TIMEOUT):
+def fetch_path_any_mirror(path, mirrors, opts=None, cfg=None, cache_dir="", timeout=HTTP_TIMEOUT):
     """Fetch a path across mirrors with automatic failover. Returns (base, final_url, html)."""
     last_err = None
     saw_404 = False
@@ -207,8 +205,8 @@ def fetch_path_any_mirror(path, mirrors, opts=None, cfg=None, timeout=HTTP_TIMEO
         try:
             final_url, body = http_get(url, timeout=timeout, cfg=cfg)
             if body and len(body) > 200:
-                if opts is not None:
-                    remember_mirror(base, opts)
+                if opts is not None and cache_dir:
+                    remember_mirror(base, opts, cache_dir)
                 return base, final_url, body
         except HttpStatusError as e:
             last_err = e
@@ -374,7 +372,7 @@ def parse_homepage(html_text):
     return sections, popular
 
 
-def build_show_catalog(mirrors, opts, cfg):
+def build_show_catalog(mirrors, opts, cfg, cache_dir):
     """Fetch homepage + dubbed + cartoon + subbed lists and build a sectioned v3 catalog."""
     base = None
     home_html = ""
@@ -384,7 +382,7 @@ def build_show_catalog(mirrors, opts, cfg):
             if body and len(body) > 5000:
                 base = m
                 home_html = body
-                remember_mirror(m, opts)
+                remember_mirror(m, opts, cache_dir)
                 break
         except Exception:
             continue
@@ -517,8 +515,8 @@ def build_show_catalog(mirrors, opts, cfg):
     }
 
 
-def get_show_catalog(mirrors, opts, cfg):
-    cached = read_json("catalog_shows.json")
+def get_show_catalog(mirrors, opts, cfg, cache_dir):
+    cached = read_json(cache_dir, "catalog_shows.json")
     now = int(time.time())
     if (
         isinstance(cached, dict)
@@ -528,8 +526,8 @@ def get_show_catalog(mirrors, opts, cfg):
     ):
         return cached
     try:
-        fresh = build_show_catalog(mirrors, opts, cfg)
-        write_json("catalog_shows.json", fresh)
+        fresh = build_show_catalog(mirrors, opts, cfg, cache_dir)
+        write_json(cache_dir, "catalog_shows.json", fresh)
         return fresh
     except Exception as e:
         if isinstance(cached, dict) and cached.get("v") == 3 and cached.get("items"):
@@ -537,12 +535,12 @@ def get_show_catalog(mirrors, opts, cfg):
         map_network_error(e)
 
 
-def get_genre_slugs(genre_id, mirrors, opts, cfg):
+def get_genre_slugs(genre_id, mirrors, opts, cfg, cache_dir):
     """Fetch and cache the set of show slugs belonging to a WCO genre page ID."""
     gid = str(genre_id or "").strip()
     if not gid or not gid.isdigit():
         return None
-    cache = read_json("genres.json")
+    cache = read_json(cache_dir, "genres.json")
     if not isinstance(cache, dict):
         cache = {}
     now = int(time.time())
@@ -551,7 +549,7 @@ def get_genre_slugs(genre_id, mirrors, opts, cfg):
         return set(hit["slugs"])
 
     try:
-        _, _, body = fetch_path_any_mirror(f"/search-by-genre/page/{gid}", mirrors, opts=opts, cfg=cfg)
+        _, _, body = fetch_path_any_mirror(f"/search-by-genre/page/{gid}", mirrors, opts=opts, cfg=cfg, cache_dir=cache_dir)
     except Exception as e:
         if isinstance(hit, dict) and hit.get("slugs") is not None:
             return set(hit["slugs"])
@@ -572,12 +570,12 @@ def get_genre_slugs(genre_id, mirrors, opts, cfg):
             slugs.append(slug)
 
     cache[gid] = {"at": now, "slugs": slugs}
-    write_json("genres.json", cache)
+    write_json(cache_dir, "genres.json", cache)
     return set(slugs)
 
 
-def build_movie_catalog(mirrors, opts, cfg):
-    _, _, html_text = fetch_path_any_mirror("/movie-list", mirrors, opts=opts, cfg=cfg)
+def build_movie_catalog(mirrors, opts, cfg, cache_dir):
+    _, _, html_text = fetch_path_any_mirror("/movie-list", mirrors, opts=opts, cfg=cfg, cache_dir=cache_dir)
     chunk = html_text
     i = chunk.find('class="ddmcc"')
     if i != -1:
@@ -601,14 +599,14 @@ def build_movie_catalog(mirrors, opts, cfg):
     return {"at": int(time.time()), "items": items}
 
 
-def get_movie_catalog(mirrors, opts, cfg):
-    cached = read_json("catalog_movies.json")
+def get_movie_catalog(mirrors, opts, cfg, cache_dir):
+    cached = read_json(cache_dir, "catalog_movies.json")
     now = int(time.time())
     if isinstance(cached, dict) and cached.get("items") and now - int(cached.get("at") or 0) < CATALOG_TTL:
         return cached["items"]
     try:
-        fresh = build_movie_catalog(mirrors, opts, cfg)
-        write_json("catalog_movies.json", fresh)
+        fresh = build_movie_catalog(mirrors, opts, cfg, cache_dir)
+        write_json(cache_dir, "catalog_movies.json", fresh)
         return fresh["items"]
     except Exception as e:
         if isinstance(cached, dict) and cached.get("items"):
@@ -616,7 +614,7 @@ def get_movie_catalog(mirrors, opts, cfg):
         map_network_error(e)
 
 
-# ===================================================================== AniList & AniSkip (best-effort)
+# ===================================================================== AniList enrichment (best-effort)
 
 def titles_match(query_title, media_obj):
     """Verify AniList result actually matches the requested show title."""
@@ -639,29 +637,33 @@ def titles_match(query_title, media_obj):
     return False
 
 
-def anilist_lookup(title, season_num=1):
-    """Best-effort AniList lookup for banner backdrop, release year, and MAL id (cached)."""
+def anilist_lookup(title, season_num=1, cache_dir=""):
+    """Best-effort AniList lookup for banner backdrop, trailer, and release year (cached)."""
     key = f"{norm_title_key(title)}::s{season_num}"
     if not key or key.startswith("::"):
         return {}
-    cache = read_json("anilist.json")
+    cache = read_json(cache_dir, "anilist.json") if cache_dir else {}
     if not isinstance(cache, dict):
         cache = {}
     now = int(time.time())
     hit = cache.get(key)
-    if isinstance(hit, dict) and now - int(hit.get("at") or 0) < ANILIST_TTL:
+    if (
+        isinstance(hit, dict)
+        and hit.get("v") == 2
+        and now - int(hit.get("at") or 0) < ANILIST_TTL
+    ):
         return hit
 
     search_q = f"{title} Season {season_num}" if season_num > 1 else title
     payload = json.dumps({
         "query": (
             "query($s:String){Media(search:$s,type:ANIME){"
-            "seasonYear bannerImage title{english romaji native} synonyms}}"
+            "seasonYear bannerImage trailer{id site} title{english romaji native} synonyms}}"
         ),
         "variables": {"s": search_q},
     }).encode("utf-8")
 
-    result = {"at": now, "year": 0, "backdrop": ""}
+    result = {"v": 2, "at": now, "year": 0, "backdrop": "", "trailer": ""}
     try:
         req = urllib.request.Request(
             "https://graphql.anilist.co",
@@ -682,15 +684,24 @@ def anilist_lookup(title, season_num=1):
             banner = media.get("bannerImage") or ""
             if isinstance(banner, str) and banner.startswith(("http://", "https://")):
                 result["backdrop"] = banner
+            tr = media.get("trailer")
+            if isinstance(tr, dict) and str(tr.get("site") or "").lower() == "youtube" and tr.get("id"):
+                tid = str(tr["id"]).strip()
+                if re.fullmatch(r"[A-Za-z0-9_-]{6,20}", tid):
+                    result["trailer"] = f"https://www.youtube.com/watch?v={tid}"
     except Exception:
-        return {}
+        return hit if isinstance(hit, dict) else {}
 
-    # Bound cache size
-    if len(cache) > 1500:
-        for k in sorted(cache, key=lambda x: int((cache.get(x) or {}).get("at") or 0))[:300]:
-            cache.pop(k, None)
-    cache[key] = result
-    write_json("anilist.json", cache)
+    if cache_dir:
+        # Re-read under update to avoid clobbering concurrent season lookups
+        fresh_cache = read_json(cache_dir, "anilist.json")
+        if not isinstance(fresh_cache, dict):
+            fresh_cache = {}
+        if len(fresh_cache) > 1500:
+            for k in sorted(fresh_cache, key=lambda x: int((fresh_cache.get(x) or {}).get("at") or 0))[:300]:
+                fresh_cache.pop(k, None)
+        fresh_cache[key] = result
+        write_json(cache_dir, "anilist.json", fresh_cache)
     return result
 
 
@@ -938,9 +949,9 @@ def parse_show_seasons(html_text, preferred_lang="dub"):
 
 # ===================================================================== metadata enrichment
 
-def enrich_page_items(items, mirrors, cfg, include_kind=False, max_fetch=None):
+def enrich_page_items(items, mirrors, cfg, cache_dir, include_kind=False, max_fetch=None):
     """Fill in cover, description, genres (and cached backdrop/year) for a page of items."""
-    meta_cache = read_json("meta_shows.json")
+    meta_cache = read_json(cache_dir, "meta_shows.json")
     if not isinstance(meta_cache, dict):
         meta_cache = {}
     now = int(time.time())
@@ -987,7 +998,7 @@ def enrich_page_items(items, mirrors, cfg, include_kind=False, max_fetch=None):
             for slug, meta in ex.map(fetch_one, need):
                 if meta:
                     meta_cache[slug] = meta
-        write_json("meta_shows.json", meta_cache)
+        write_json(cache_dir, "meta_shows.json", meta_cache)
 
     enriched = []
     for it in items:
@@ -1107,7 +1118,7 @@ def probe_video_url(url, headers):
         return False
 
 
-def resolve_stream(slug, kind, mirrors, opts, cfg):
+def resolve_stream(slug, kind, mirrors, opts, cfg, cache_dir):
     """Resolve a WCO episode or movie slug to a direct playable MP4 stream + headers + subtitles."""
     slug = slug.strip("/")
     if not slug:
@@ -1134,7 +1145,7 @@ def resolve_stream(slug, kind, mirrors, opts, cfg):
         embed_url = extract_embed_url(page_html)
         if embed_url:
             page_base = base
-            remember_mirror(base, opts)
+            remember_mirror(base, opts, cache_dir)
             break
         if is_premium_gated(page_html):
             premium_blocked = True
@@ -1189,11 +1200,11 @@ def resolve_stream(slug, kind, mirrors, opts, cfg):
     if not servers:
         fail("unavailable", "WCO did not return a video server.")
 
-    # Map every resolution WCO provides (highest to lowest) and verify each in parallel
-    # so we only report resolutions the server actually has for this video.
+    # Map every resolution WCO provides (highest to lowest, named by height for phone & PC)
+    # and verify each in parallel so we only report resolutions the server actually has.
     tier_defs = [
-        ("uhd", "4K"),
-        ("4k", "4K"),
+        ("uhd", "2160p"),
+        ("4k", "2160p"),
         ("fhd", "1080p"),
         ("hd", "720p"),
         ("enc", "576p"),
@@ -1265,33 +1276,32 @@ def resolve_stream(slug, kind, mirrors, opts, cfg):
             "lang": "en",
         })
 
-    res = {
+    return {
         "url": chosen,
         "headers": stream_headers,
         "subtitles": subtitles,
         "qualities": qualities,
     }
-    answer(res)
 
 
 # ===================================================================== commands
 
-def filtered_show_slugs(cat, mirrors, opts, cfg):
+def filtered_show_slugs(cat, mirrors, opts, cfg, cache_dir):
     """Apply active Category and Genre filters to the show catalog."""
     section = str(opts.get("catalog") or opts.get("section") or "all").strip().lower()
     slug_list = cat.get("lists", {}).get(section) or cat.get("lists", {}).get("all") or []
 
     genre_id = str(opts.get("genre") or "any").strip().lower()
     if genre_id and genre_id != "any":
-        gslugs = get_genre_slugs(genre_id, mirrors, opts, cfg)
+        gslugs = get_genre_slugs(genre_id, mirrors, opts, cfg, cache_dir)
         if gslugs is not None:
             slug_list = [s for s in slug_list if s in gslugs]
     return slug_list
 
 
-def cmd_rows(mirrors, opts, cfg):
+def cmd_rows(mirrors, opts, cfg, cache_dir):
     """Home-style curated rows for the WCO tab (when no filter is active)."""
-    cat = get_show_catalog(mirrors, opts, cfg)
+    cat = get_show_catalog(mirrors, opts, cfg, cache_dir)
     items_map = cat.get("items") or {}
     row_defs = [
         ("Recent Releases", (cat.get("rows") or {}).get("recent") or []),
@@ -1310,7 +1320,7 @@ def cmd_rows(mirrors, opts, cfg):
                 seen.add(s)
                 unique_items.append(items_map[s])
 
-    enriched_list = enrich_page_items(unique_items, mirrors, cfg, include_kind=True, max_fetch=24)
+    enriched_list = enrich_page_items(unique_items, mirrors, cfg, cache_dir, include_kind=True, max_fetch=24)
     enriched_map = {it["id"]: it for it in enriched_list}
 
     rows = []
@@ -1318,14 +1328,14 @@ def cmd_rows(mirrors, opts, cfg):
         row_items = [enriched_map[s] for s in slugs if s in enriched_map]
         if row_items:
             rows.append({"title": title, "items": row_items})
-    answer({"rows": rows})
+    return {"rows": rows}
 
 
-def cmd_shows(page_arg, mirrors, opts, cfg):
-    cat = get_show_catalog(mirrors, opts, cfg)
+def cmd_shows(page_arg, mirrors, opts, cfg, cache_dir):
+    cat = get_show_catalog(mirrors, opts, cfg, cache_dir)
     order = str(opts.get("order") or "featured").strip().lower()
 
-    slug_list = filtered_show_slugs(cat, mirrors, opts, cfg)
+    slug_list = filtered_show_slugs(cat, mirrors, opts, cfg, cache_dir)
     items_map = cat.get("items") or {}
     items = [items_map[s] for s in slug_list if s in items_map]
 
@@ -1337,17 +1347,17 @@ def cmd_shows(page_arg, mirrors, opts, cfg):
     page = int(page_arg) if page_arg and page_arg.isdigit() else 0
     start = page * PAGE_SIZE
     chunk = items[start:start + PAGE_SIZE]
-    enriched = enrich_page_items(chunk, mirrors, cfg)
+    enriched = enrich_page_items(chunk, mirrors, cfg, cache_dir)
     nxt = str(page + 1) if start + PAGE_SIZE < len(items) else None
-    answer({"items": enriched, "next": nxt})
+    return {"items": enriched, "next": nxt}
 
 
-def cmd_show(slug, mirrors, opts, cfg):
+def cmd_show(slug, mirrors, opts, cfg, cache_dir):
     slug = slug.strip("/")
     if not slug:
         fail("not_found", "No show id was given.")
     try:
-        _, _, body = fetch_path_any_mirror(f"/anime/{slug}", mirrors, opts=opts, cfg=cfg)
+        _, _, body = fetch_path_any_mirror(f"/anime/{slug}", mirrors, opts=opts, cfg=cfg, cache_dir=cache_dir)
     except Exception as e:
         map_network_error(e, "This show is no longer on WCO.")
 
@@ -1359,16 +1369,32 @@ def cmd_show(slug, mirrors, opts, cfg):
 
     title = meta["title"] or slug
     backdrop = ""
+    trailer = ""
     year = 0
 
-    # Best-effort AniList enrichment for anime backdrop & year
+    # Best-effort AniList enrichment for anime backdrop, trailer, year, and season backdrops
     if is_anime:
-        al = anilist_lookup(title, season_num=1)
+        al = anilist_lookup(title, season_num=1, cache_dir=cache_dir)
         backdrop = al.get("backdrop") or ""
+        trailer = al.get("trailer") or ""
         year = int(al.get("year") or 0)
 
+        # Look up per-season backdrops when a show has multiple regular seasons (capped to keep fast)
+        extra_seasons = [s for s in seasons if s["number"] > 1 and "special" not in s["name"].lower()][:5]
+        if extra_seasons:
+            def fetch_s_al(s):
+                return s["number"], anilist_lookup(title, season_num=s["number"], cache_dir=cache_dir)
+
+            with ThreadPoolExecutor(max_workers=min(4, len(extra_seasons))) as ex:
+                s_map = dict(ex.map(fetch_s_al, extra_seasons))
+            for s in seasons:
+                if s["number"] == 1 and backdrop:
+                    s["backdrop"] = backdrop
+                elif s["number"] in s_map and (s_map[s["number"]].get("backdrop") or ""):
+                    s["backdrop"] = s_map[s["number"]]["backdrop"]
+
     # Save metadata for fast future cards
-    meta_cache = read_json("meta_shows.json")
+    meta_cache = read_json(cache_dir, "meta_shows.json")
     if not isinstance(meta_cache, dict):
         meta_cache = {}
     meta_cache[slug] = {
@@ -1380,7 +1406,7 @@ def cmd_show(slug, mirrors, opts, cfg):
         "genres": meta["genres"],
         "at": int(time.time()),
     }
-    write_json("meta_shows.json", meta_cache)
+    write_json(cache_dir, "meta_shows.json", meta_cache)
 
     out = {
         "id": slug,
@@ -1393,20 +1419,22 @@ def cmd_show(slug, mirrors, opts, cfg):
     }
     if backdrop:
         out["backdrop"] = backdrop
+    if trailer:
+        out["trailer"] = trailer
     if year:
         out["year"] = year
-    answer(out)
+    return out
 
 
-def cmd_search(query, page_arg, mirrors, opts, cfg):
+def cmd_search(query, page_arg, mirrors, opts, cfg, cache_dir):
     q = (query or "").strip()
     if not q:
-        answer({"items": [], "next": None})
+        return {"items": [], "next": None}
 
     # Run live WCO server search and catalog lookup concurrently
     with ThreadPoolExecutor(max_workers=2) as ex:
         fut_live = ex.submit(wco_live_search, q, mirrors, cfg)
-        fut_cat = ex.submit(get_show_catalog, mirrors, opts, cfg)
+        fut_cat = ex.submit(get_show_catalog, mirrors, opts, cfg, cache_dir)
         live_hits = fut_live.result()
         try:
             cat = fut_cat.result()
@@ -1419,7 +1447,7 @@ def cmd_search(query, page_arg, mirrors, opts, cfg):
     active_genre = str(opts.get("genre") or "any").strip().lower()
     allowed_slugs = None
     if active_cat != "all" or (active_genre and active_genre != "any"):
-        allowed_slugs = set(filtered_show_slugs(cat, mirrors, opts, cfg))
+        allowed_slugs = set(filtered_show_slugs(cat, mirrors, opts, cfg, cache_dir))
 
     q_low = q.lower()
     q_norm = norm_title_key(q)
@@ -1526,7 +1554,7 @@ def cmd_search(query, page_arg, mirrors, opts, cfg):
     chunk = ranked[start:start + SEARCH_PAGE_SIZE]
     # For very short 1-2 char typing prefixes, avoid hammering WCO with 32 detail fetches
     if len(q_norm) <= 2:
-        meta_cache = read_json("meta_shows.json") or {}
+        meta_cache = read_json(cache_dir, "meta_shows.json") or {}
         enriched = []
         for it in chunk:
             m = meta_cache.get(it["id"]) or {}
@@ -1544,13 +1572,13 @@ def cmd_search(query, page_arg, mirrors, opts, cfg):
                 entry["year"] = int(m["year"])
             enriched.append(entry)
     else:
-        enriched = enrich_page_items(chunk, mirrors, cfg, include_kind=True)
+        enriched = enrich_page_items(chunk, mirrors, cfg, cache_dir, include_kind=True)
     nxt = str(page + 1) if start + SEARCH_PAGE_SIZE < len(ranked) else None
-    answer({"items": enriched, "next": nxt})
+    return {"items": enriched, "next": nxt}
 
 
-def cmd_movies(page_arg, mirrors, opts, cfg):
-    items = get_movie_catalog(mirrors, opts, cfg)
+def cmd_movies(page_arg, mirrors, opts, cfg, cache_dir):
+    items = get_movie_catalog(mirrors, opts, cfg, cache_dir)
     order = str(opts.get("order") or "featured").strip().lower()
     if order == "az":
         items = sorted(items, key=lambda i: i["title"].lower())
@@ -1560,15 +1588,15 @@ def cmd_movies(page_arg, mirrors, opts, cfg):
     start = page * PAGE_SIZE
     chunk = items[start:start + PAGE_SIZE]
     nxt = str(page + 1) if start + PAGE_SIZE < len(items) else None
-    answer({"items": chunk, "next": nxt})
+    return {"items": chunk, "next": nxt}
 
 
-def cmd_movie(slug, mirrors, opts, cfg):
+def cmd_movie(slug, mirrors, opts, cfg, cache_dir):
     slug = slug.strip("/")
     if not slug:
         fail("not_found", "No movie id was given.")
     try:
-        _, _, body = fetch_path_any_mirror(f"/{slug}", mirrors, opts=opts, cfg=cfg)
+        _, _, body = fetch_path_any_mirror(f"/{slug}", mirrors, opts=opts, cfg=cfg, cache_dir=cache_dir)
     except Exception as e:
         map_network_error(e, "This movie is no longer on WCO.")
 
@@ -1586,42 +1614,70 @@ def cmd_movie(slug, mirrors, opts, cfg):
     cm = re.search(r'property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']', body, re.I)
     if cm:
         cover = normalize_cover(cm.group(1))
-    answer({
+    return {
         "id": slug,
         "title": title or slug.replace("-", " ").title(),
         "cover": cover,
         "genres": ["Movie"],
         "options": [],
-    })
+    }
 
 
-def main():
-    args = sys.argv[1:]
+def answer(args, tv):
+    """V4 plugin entrypoint (works on both Android and PC)."""
     if not args:
-        fail("failed", "No command given.")
+        return {"error": {"code": "failed", "message": "No command given."}}
 
-    opts = load_options()
-    cfg = load_config()
-    mirrors = get_mirrors(opts, cfg)
-    cmd = args[0]
+    plugin_dir = getattr(tv, "dir", "") or os.path.dirname(os.path.abspath(__file__))
+    cache_dir = getattr(tv, "cache", "") or os.path.join(plugin_dir, ".cache")
+    raw_opts = getattr(tv, "options", None)
+    opts = dict(raw_opts) if isinstance(raw_opts, dict) else {}
 
-    if cmd == "rows":
-        cmd_rows(mirrors, opts, cfg)
-    elif cmd == "shows":
-        cmd_shows(args[1] if len(args) > 1 else "", mirrors, opts, cfg)
-    elif cmd == "show":
-        cmd_show(args[1] if len(args) > 1 else "", mirrors, opts, cfg)
-    elif cmd == "search":
-        cmd_search(args[1] if len(args) > 1 else "", args[2] if len(args) > 2 else "", mirrors, opts, cfg)
-    elif cmd == "movies":
-        cmd_movies(args[1] if len(args) > 1 else "", mirrors, opts, cfg)
-    elif cmd == "movie":
-        cmd_movie(args[1] if len(args) > 1 else "", mirrors, opts, cfg)
-    elif cmd == "stream" and len(args) >= 3 and args[1] in ("episode", "movie"):
-        resolve_stream(args[2], args[1], mirrors, opts, cfg)
-    else:
-        fail("failed", f"Unknown command: {' '.join(args)}")
+    try:
+        cfg = load_config(plugin_dir, cache_dir)
+        mirrors = get_mirrors(opts, cfg, cache_dir)
+        cmd = str(args[0])
+
+        if cmd == "rows":
+            return cmd_rows(mirrors, opts, cfg, cache_dir)
+        if cmd == "shows":
+            return cmd_shows(args[1] if len(args) > 1 else "", mirrors, opts, cfg, cache_dir)
+        if cmd == "show":
+            return cmd_show(args[1] if len(args) > 1 else "", mirrors, opts, cfg, cache_dir)
+        if cmd == "search":
+            return cmd_search(
+                args[1] if len(args) > 1 else "",
+                args[2] if len(args) > 2 else "",
+                mirrors,
+                opts,
+                cfg,
+                cache_dir,
+            )
+        if cmd == "movies":
+            return cmd_movies(args[1] if len(args) > 1 else "", mirrors, opts, cfg, cache_dir)
+        if cmd == "movie":
+            return cmd_movie(args[1] if len(args) > 1 else "", mirrors, opts, cfg, cache_dir)
+        if cmd == "stream" and len(args) >= 3 and args[1] in ("episode", "movie"):
+            return resolve_stream(args[2], args[1], mirrors, opts, cfg, cache_dir)
+        fail("failed", f"Unknown command: {' '.join(str(a) for a in args)}")
+    except PluginError as e:
+        return {"error": {"code": e.code, "message": e.message}}
 
 
 if __name__ == "__main__":
-    main()
+    from types import SimpleNamespace
+    _here = os.path.dirname(os.path.abspath(__file__))
+    try:
+        _opts = json.loads(os.environ.get("TV_OPTIONS") or "{}")
+        if not isinstance(_opts, dict):
+            _opts = {}
+    except ValueError:
+        _opts = {}
+    _tv = SimpleNamespace(
+        options=_opts,
+        cache=os.environ.get("TV_SOURCE_CACHE") or os.path.join(_here, ".cache"),
+        dir=os.environ.get("TV_SOURCE_DIR") or _here,
+        device="pc",
+    )
+    sys.stdout.write(json.dumps(answer(sys.argv[1:], _tv), ensure_ascii=False) + "\n")
+    sys.stdout.flush()
